@@ -69,6 +69,6 @@ metadata:
   namespace: chat-app
 type: Opaque
 stringData:
-  mongo-username: YWRtaW4=        # base64 of "admin"
-  mongo-password: cGFzc3dvcmQ=   # base64 of "password"
+  mongo-username: admin
+  mongo-password: password   
   jwt: AI2kAxXwcvfqt8kIDZk+ORm3N1IXoWMDQybS821+dJo=
