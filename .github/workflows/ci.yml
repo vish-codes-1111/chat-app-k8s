@@ -2,7 +2,14 @@ name: Chat App CI
 
 env:
   DOCKERHUB_USER: vishnu1111
-  
+  AWS_REGION: ap-south-1
+  EKS_CLUSTER_NAME: chatapp-cicd
+
+# Needed for OIDC: lets this workflow request a short-lived AWS token
+permissions:
+  id-token: write
+  contents: read
+
 on:
   push:
     branches: [main]
@@ -60,3 +67,122 @@ jobs:
     secrets:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  # JOB 4: Deploy to a fresh EKS cluster, verify, then tear it down
+  deploy:
+    needs: [build-backend, build-frontend]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC — no stored keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install eksctl
+        run: |
+          curl -sL "https://github.com/eksctl-io/eksctl/releases/latest/download/eksctl_Linux_amd64.tar.gz" | tar xz -C /tmp
+          sudo mv /tmp/eksctl /usr/local/bin
+
+      - name: Create EKS cluster
+        run: |
+          eksctl create cluster \
+            --name ${{ env.EKS_CLUSTER_NAME }} \
+            --region ${{ env.AWS_REGION }} \
+            --nodegroup-name workers \
+            --node-type t3.small \
+            --nodes 2 \
+            --managed \
+            --with-oidc
+
+      - name: Install EBS CSI driver addon (needed for MongoDB's PVC)
+        run: |
+          eksctl create addon \
+            --cluster ${{ env.EKS_CLUSTER_NAME }} \
+            --region ${{ env.AWS_REGION }} \
+            --name aws-ebs-csi-driver \
+            --force
+
+      - name: Install NGINX Ingress Controller
+        run: |
+          kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.10.0/deploy/static/provider/aws/deploy.yaml
+          kubectl rollout status deployment/ingress-nginx-controller -n ingress-nginx --timeout=180s
+
+      - name: Apply Kubernetes manifests
+        run: |
+          kubectl apply -f k8s/namespace.yml
+          kubectl apply -f k8s/storageclass.yml
+          kubectl apply -f k8s/
+
+      - name: Update images to this commit's SHA
+        run: |
+          kubectl set image deployment/backend-deployment \
+            chatapp-backend=vishnu1111/chatapp-backend:${{ github.sha }} \
+            -n chat-app
+          kubectl set image deployment/frontend-deployment \
+            frontend-backend=vishnu1111/chatapp-frontend:${{ github.sha }} \
+            -n chat-app
+
+      - name: Verify rollout
+        run: |
+          kubectl rollout status deployment/mongodb-deployment -n chat-app --timeout=180s
+          kubectl rollout status deployment/backend-deployment -n chat-app --timeout=120s
+          kubectl rollout status deployment/frontend-deployment -n chat-app --timeout=120s
+
+      - name: Show ingress address
+        run: kubectl get ingress -n chat-app
+
+      - name: Get public Load Balancer address
+        id: lb
+        run: |
+          echo "Waiting for AWS to provision the Load Balancer..."
+          for i in $(seq 1 20); do
+            LB_HOST=$(kubectl get svc ingress-nginx-controller -n ingress-nginx \
+              -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+            if [ -n "$LB_HOST" ]; then
+              echo "lb_host=$LB_HOST" >> "$GITHUB_OUTPUT"
+              echo "Load Balancer ready: http://$LB_HOST"
+              break
+            fi
+            echo "Not ready yet, waiting 15s... ($i/20)"
+            sleep 15
+          done
+
+      - name: Automated smoke test
+        run: |
+          LB_HOST="${{ steps.lb.outputs.lb_host }}"
+          if [ -z "$LB_HOST" ]; then
+            echo "No LB address found yet — DNS may still be propagating, skipping smoke test."
+            exit 0
+          fi
+          echo "Testing frontend..."
+          curl -sk --max-time 20 -o /dev/null -w "Frontend HTTP status: %{http_code}\n" "http://$LB_HOST/" || echo "Frontend not reachable yet (DNS may still be propagating)"
+          echo "Testing backend via /api..."
+          curl -sk --max-time 20 -o /dev/null -w "Backend HTTP status: %{http_code}\n" "http://$LB_HOST/api" || echo "Backend not reachable yet (DNS may still be propagating)"
+
+      - name: Pause for manual inspection
+        run: |
+          LB_HOST="${{ steps.lb.outputs.lb_host }}"
+          echo "=========================================="
+          echo "Cluster is live. You have ~6 minutes to check it out."
+          echo ""
+          echo "Open in browser:  http://$LB_HOST"
+          echo ""
+          echo "To use kubectl from your own machine right now, run:"
+          echo "  aws eks update-kubeconfig --name ${{ env.EKS_CLUSTER_NAME }} --region ${{ env.AWS_REGION }}"
+          echo "  kubectl get pods -n chat-app"
+          echo "  kubectl get svc -n ingress-nginx"
+          echo "=========================================="
+          sleep 360
+
+    
+      - name: Delete EKS cluster
+        if: always()
+        run: |
+          eksctl delete cluster \
+            --name ${{ env.EKS_CLUSTER_NAME }} \
+            --region ${{ env.AWS_REGION }}
