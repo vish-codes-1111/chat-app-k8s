@@ -181,7 +181,7 @@ jobs:
 
     
       - name: Delete EKS cluster
-        if: always()
+        if: false
         run: |
           eksctl delete cluster \
             --name ${{ env.EKS_CLUSTER_NAME }} \
